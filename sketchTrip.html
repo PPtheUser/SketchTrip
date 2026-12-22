@@ -108,7 +108,7 @@ a{color:#365d48}
   <section id="favoriteView" hidden><h2>찜한 명소</h2><div id="favorites" class="cards"></div></section>
   <section id="courseView" hidden>
     <h2>나의 스케치 코스</h2>
-    <p class="muted">가까운 순서 정렬 후 도보 또는 자동차의 실제 이동 경로를 조회해 보세요.</p>
+    <p class="muted">이동수단을 선택하고 가까운 순서로 정렬하면 새 순서의 실제 이동 경로까지 자동으로 조회합니다.</p>
     <button class="primary" id="optimize">가까운 순서로 정렬</button>
     <div class="route-tools"><label for="travelMode">이동수단</label><select id="travelMode"><option value="foot">도보</option><option value="car">자동차</option></select><button class="primary" id="routeButton">실제 경로 조회</button></div>
     <div id="routeSummary" class="route-summary" hidden></div><p id="routeStatus" class="muted" role="status"></p>
@@ -353,10 +353,14 @@ async function calculateRoute(){
   if(course.some(p=>!hasCoords(p))){routeError="위치 정보가 없는 명소를 제외한 후 경로를 조회해 주세요.";render();return}
   const key=routeKey(),mode=$("travelMode").value;
   if(routeCache.has(key)){routeResult=routeCache.get(key);routeError="";render();return}
-  if(Date.now()-lastRouteRequest<1100)return;
   const coords=course.map(p=>p.lng.toFixed(6)+","+p.lat.toFixed(6)).join(";");
-  routeBusy=true;routeError="";lastRouteRequest=Date.now();render();
+  routeBusy=true;routeError="";render();
   try{
+    // 요청 간 간격을 보장하되, 정렬 직후 새 경로를 조용히 생략하지 않습니다.
+    const wait=Math.max(0,1100-(Date.now()-lastRouteRequest));
+    if(wait)await new Promise(resolve=>setTimeout(resolve,wait));
+    if(key!==routeKey())return;
+    lastRouteRequest=Date.now();
     const url=routeEndpoints[mode]+coords+"?overview=simplified&geometries=geojson&steps=false&generate_hints=false&alternatives=false";
     const response=await fetch(url,{signal:AbortSignal.timeout(18000),referrerPolicy:"strict-origin-when-cross-origin"});
     if(!response.ok)throw Error("길찾기 서비스 HTTP "+response.status);
@@ -393,8 +397,9 @@ function render(){
   $("routeSummary").textContent=actual?($("travelMode").value==="foot"?"도보":"자동차")+" · "+km(actual.distance/1000)+" · 예상 "+durationText(actual.duration):"";
   $("courseInfo").textContent=actual?course.length+"곳 · 첫 장소부터 마지막 장소까지":" "+course.length+"곳 · 직선거리 합 "+km(sum)+(missing?" (좌표 없는 구간 제외)":"");
   $("routeStatus").textContent=routeBusy?"실제 경로를 불러오는 중...":routeError|| (actual?"OpenStreetMap 도로망 기반 추정값입니다. 실시간 교통·방문 시간은 반영하지 않습니다.":"장소 2곳 이상을 추가하고 실제 경로 조회를 누르면 이동거리와 시간을 알 수 있어요.");
-  $("routeLegend").textContent=actual?"번호는 방문 순서, 파란 선은 길찾기 서비스가 반환한 이동 경로입니다.":"번호는 방문 순서, 점선은 아직 실제 길찾기를 수행하지 않은 직선 연결입니다.";
-  $("optimize").disabled=course.length<2;
+  $("routeLegend").textContent=actual?"번호는 방문 순서, 파란 선은 길찾기 서비스가 반환한 이동 경로입니다.":"번호는 방문 순서, 점선은 실제 경로 계산 전의 직선 연결입니다.";
+  $("optimize").disabled=routeBusy||course.length<2;
+  $("travelMode").disabled=routeBusy;
   $("courseList").innerHTML=course.length?course.map((p,i)=>'<div class="course-item"><button class="course-thumb" style="padding:0" data-action="detail" data-id="'+safe(p.id)+'" aria-label="'+safe(p.title)+' 상세 정보">'+photo(p)+'</button><div class="course-description"><b>'+(i+1)+'. '+safe(p.title)+'</b><br><small>'+safe(p.address)+'</small>'+(i?'<br><small>이전 장소에서 '+(actual?km(actual.legs[i-1].distance/1000)+' · 예상 '+durationText(actual.legs[i-1].duration):km(dist(course[i-1],p))+' (직선)')+'</small>':'')+'</div><div class="actions">'+button("up",p.id,"↑",false,i===0)+button("down",p.id,"↓",false,i===course.length-1)+'<a href="'+safe(mapURL(p))+'" target="_blank" rel="noopener">지도</a>'+button("course",p.id,"삭제")+'</div></div>').join(""):empty("명소에서 ＋ 코스 버튼을 눌러주세요.");
   updateCourseMap();
   if(detailId)refreshDetail();
@@ -404,11 +409,14 @@ function switchTab(t){
   document.querySelectorAll("[data-tab]").forEach(b=>b.classList.toggle("active",b.dataset.tab===t));render();
 }
 function storeLists(){routeError="";save("sketch-fav",fav);save("sketch-course",course);render()}
-$("optimize").onclick=()=>{
+$("optimize").onclick=async()=>{
+  if(routeBusy||course.length<2)return;
   let left=course.filter(hasCoords), unknown=course.filter(p=>!hasCoords(p)), ordered=[], start=pos||left.shift();
   if(!pos&&start)ordered.push(start);
   while(left.length){left.sort((a,b)=>dist(start,a)-dist(start,b));start=left.shift();ordered.push(start)}
   course=[...ordered,...unknown];storeLists();
+  // 방문 순서가 바뀌었으므로 새 순서로 길찾기까지 자동으로 수행합니다.
+  await calculateRoute();
 };
 $("searchForm").onsubmit=e=>{e.preventDefault();runSearch()};
 $("loadMore").onclick=()=>{if(!busy){page++;runSearch(true)}};
